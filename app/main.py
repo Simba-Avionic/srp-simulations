@@ -1,139 +1,157 @@
+import argparse
 import asyncio
+import ipaddress
 import json
 import logging
-import csv
-from datetime import datetime
-
-from someipy.logging import set_someipy_log_level
-from someipy.service_discovery import construct_service_discovery
-
-from parsers.settings import MULTICAST_GROUP, SD_PORT, INTERFACE_IP
-
-from app.services.engineservice import initialize_engineservice, EngineService
-from app.services.envapp import initialize_envapp, EnvApp
-from app.services.fileloggerapp import initialize_fileloggerapp, FileLoggerApp
-from app.services.gpsservice import initialize_gpsservice, GPSService
-from app.services.mainservice import initialize_mainservice, MainService
-from app.services.primerservice import initialize_primerservice, PrimerService
-from app.services.recoveryservice import initialize_recoveryservice, RecoveryService
-from app.services.servoservice import initialize_servoservice, ServoService
-
-from loguru import logger
+import socket
+import struct
+import sys
 from contextlib import asynccontextmanager
 
-async def initialize_service_discovery():
-    sd = await construct_service_discovery(MULTICAST_GROUP, SD_PORT, INTERFACE_IP)
-    return sd
+from loguru import logger
+from someipy.logging import set_someipy_log_level
 
-async def run_engine_service_manager(sd):
-    await initialize_engineservice(sd)
+from app import settings
+from app.boards import Board, Codec, load_definitions
+from app.unicast_sd import offer_to_finders, open_service_discovery
 
-async def run_env_service_manager(sd):
-    await initialize_envapp(sd)
+DEFINITIONS, STRUCTS = load_definitions(settings.definitions_dir())
+SERVICES = {name: body for name, body in DEFINITIONS}
 
-async def run_servo_service_manager(sd):
-    await initialize_servoservice(sd)
 
-async def run_fileloggerapp_manager(sd):
-    await initialize_fileloggerapp(sd)
+def resolve_ip(value):
+    try:
+        return str(ipaddress.IPv4Address(value))
+    except ValueError:
+        pass
+    try:
+        import fcntl
 
-async def run_primerservice_manager(sd):
-    await initialize_primerservice(sd)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            info = fcntl.ioctl(sock.fileno(), 0x8915, struct.pack("256s", value[:15].encode()))
+        return socket.inet_ntoa(info[20:24])
+    except (ImportError, OSError):
+        pass
+    try:
+        return socket.gethostbyname(value)
+    except OSError:
+        raise SystemExit(f"{value!r} is not an IPv4 address, interface or known host")
 
-async def run_mainservice_manager(sd):
-    await initialize_mainservice(sd)
 
-async def run_gpsservice_manager(sd):
-    await initialize_gpsservice(sd)
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="Simulate the boards and play input.json.")
+    parser.add_argument("--interface-ip", help="IP or interface to serve on (config.json INTERFACE_IP)")
+    parser.add_argument("--advertised-ip", help="public IP to offer when behind NAT (ADVERTISED_IP)")
+    parser.add_argument("--no-multicast", action="store_true", help="unicast discovery only")
+    parser.add_argument("--input", default="input.json", help="events to play (default input.json)")
+    parser.add_argument("--loop", action="store_true", help="replay the input forever")
+    parser.add_argument(
+        "--services", nargs="+", metavar="NAME", help=f"offer only these ({', '.join(SERVICES)})"
+    )
+    return parser.parse_args(argv)
 
-async def run_recovery_manager(sd):
-    await initialize_recoveryservice(sd)
+
+def apply_args(args):
+    if args.interface_ip:
+        settings.INTERFACE_IP = args.interface_ip
+    settings.INTERFACE_IP = resolve_ip(settings.INTERFACE_IP)
+    if args.advertised_ip:
+        settings.ADVERTISED_IP = args.advertised_ip
+    if settings.ADVERTISED_IP:
+        settings.ADVERTISED_IP = resolve_ip(settings.ADVERTISED_IP)
+    if args.no_multicast:
+        settings.MULTICAST = False
+    unknown = set(args.services or ()) - set(SERVICES)
+    if unknown:
+        raise SystemExit(f"Unknown service {', '.join(sorted(unknown))} (known: {', '.join(SERVICES)})")
+
 
 @asynccontextmanager
-async def lifespan():
-    sd_instance = await initialize_service_discovery()
-    set_someipy_log_level(logging.INFO)
-
-    tasks = [
-        asyncio.create_task(run_engine_service_manager(sd_instance)),
-        asyncio.create_task(run_env_service_manager(sd_instance)),
-        asyncio.create_task(run_servo_service_manager(sd_instance)),
-        asyncio.create_task(run_fileloggerapp_manager(sd_instance)),
-        asyncio.create_task(run_primerservice_manager(sd_instance)),
-        asyncio.create_task(run_mainservice_manager(sd_instance)),
-        asyncio.create_task(run_gpsservice_manager(sd_instance)),
-        asyncio.create_task(run_recovery_manager(sd_instance)),
-    ]
-
+async def lifespan(services):
+    sd = await open_service_discovery(
+        settings.MULTICAST_GROUP, settings.SD_PORT, settings.INTERFACE_IP, settings.MULTICAST
+    )
+    offer_to_finders(sd)
+    multicast = settings.MULTICAST_GROUP if settings.MULTICAST else "off"
+    logger.info(f"SD on {settings.INTERFACE_IP}:{settings.SD_PORT}, multicast {multicast}")
+    codec = Codec(STRUCTS)
+    boards = {
+        name: Board(name, body, port, codec, sd)
+        for port, (name, body) in enumerate(DEFINITIONS, start=settings.FIRST_PORT)
+        if name in services
+    }
     try:
-        yield sd_instance
+        for board in boards.values():
+            await board.start()
+        yield boards
     finally:
         logger.info("Shutting down all services...")
-        for t in tasks:
-            t.cancel()
-        for t in tasks:
-            try:
-                await t
-            except asyncio.CancelledError:
-                pass
-        
-        sd_instance.close()
+        for board in boards.values():
+            if board.instance:
+                await board.stop()
+        sd.close()
         logger.info("Service discovery shutdown complete.")
 
 
+def load_events(json_path, services):
+    with open(json_path, encoding="utf-8") as f:
+        data = json.load(f)
+    events = []
+    for service_name, entries in data.items():
+        if service_name not in SERVICES:
+            logger.warning(f"{json_path}: unknown service {service_name!r}, skipped (known: {', '.join(SERVICES)})")
+            continue
+        if service_name not in services:
+            logger.warning(f"{json_path}: {service_name} is not offered (--services), skipped")
+            continue
+        events_of = SERVICES[service_name].get("events", {})
+        names = {name.lower(): name for name in events_of}
+        for entry in entries:
+            event = names.get(entry["event"].strip().lower())
+            if event is None:
+                logger.warning(
+                    f"{json_path}: {service_name} has no event {entry['event']!r}, skipped "
+                    f"(events: {', '.join(events_of) or 'none'})"
+                )
+                continue
+            events.append((float(entry["seconds_after_start"]), service_name, event, entry["value"]))
+    return sorted(events, key=lambda e: e[0])
 
-async def run_events(sd_instance, json_path="input.json"):
-    start_time = datetime.now().timestamp()
 
+async def run_events(managers, events, loop_forever):
+    if not events:
+        logger.warning("No events to send")
+        return
+    while True:
+        start = asyncio.get_running_loop().time()
+        for at, service_name, event, value in events:
+            await asyncio.sleep(max(0.0, at - (asyncio.get_running_loop().time() - start)))
+            try:
+                managers[service_name].send(event, value)
+            except Exception as error:
+                logger.error(f"{service_name}.{event} <- {value!r} failed: {error}")
+        if not loop_forever:
+            return
+        await asyncio.sleep(1.0)
+
+
+async def main(argv=None):
+    args = parse_args(argv)
+    apply_args(args)
+    services = args.services or list(SERVICES)
     try:
-        with open(json_path) as f:
-            data = json.load(f)
-
-        # Flatten all events across services and attach service name
-        all_events = []
-        for service_name, events in data.items():
-            for event in events:
-                all_events.append({
-                    "service": service_name,
-                    **event
-                })
-
-        # Sort all events globally by seconds_after_start
-        all_events_sorted = sorted(all_events, key=lambda x: x["seconds_after_start"])
-
-        # Execute events in chronological order
-        for event in all_events_sorted:
-            service_name = event["service"]
-            event_name = event["event"]
-            value = event["value"]
-            exec_time = float(event["seconds_after_start"])
-
-            now = datetime.now().timestamp()
-            await asyncio.sleep(max(0, exec_time - (now - start_time)))
-
-            # Get the service instance dynamically
-            service_class = globals().get(service_name)
-            if service_class:
-                manager_instance = service_class(sd_instance)
-                method_name = f"send_{event_name.strip().lower()}"
-                method = getattr(manager_instance, method_name, None)
-                if method:
-                    method(value)  # value can be number, string, or dict
-                else:
-                    logger.warning(f"Method {method_name} not found in {service_name}")
-            else:
-                logger.warning(f"{service_name} class not found")
-                
+        events = load_events(args.input, services)
     except FileNotFoundError:
-        logger.warning(f"JSON file '{json_path}' not found. No events will be sent.")
+        logger.warning(f"JSON file '{args.input}' not found. No events will be sent.")
+        events = []
     except json.JSONDecodeError as e:
-        logger.error(f"Error parsing JSON file '{json_path}': {e}")
-        
-async def main():
-    async with lifespan() as sd:
-        await run_events(sd)
+        raise SystemExit(f"Error parsing JSON file '{args.input}': {e}")
+    set_someipy_log_level(logging.WARNING)
+    async with lifespan(services) as managers:
+        await run_events(managers, events, args.loop)
         logger.info("All events dispatched. Simulation running. Press Ctrl+C to stop.")
         await asyncio.Event().wait()
+
 
 if __name__ == "__main__":
     logger.add("srp-simulations.log", rotation="5 MB")
@@ -141,3 +159,5 @@ if __name__ == "__main__":
         asyncio.run(main())
     except KeyboardInterrupt:
         logger.info("Simulation stopped by user.")
+    except OSError as error:
+        sys.exit(f"error: {error} (is the IP on this machine and the port free?)")
