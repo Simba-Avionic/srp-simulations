@@ -1,5 +1,2 @@
-git+https://github.com/Simba-Avionic/someipy.git
-asyncio
+someipy @ git+https://github.com/Simba-Avionic/someipy.git@095d168a0c3561da4648feffe5d3eecf8bcee581
 loguru
-typing
-pyyaml

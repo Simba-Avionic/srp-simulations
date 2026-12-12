@@ -1,33 +1,28 @@
 {
-  "EnvApp": [
+  "FcRadioService": [
+    {"event": "GSEOxidizerTankPressEvent", "value": 1234, "seconds_after_start": 2},
+    {"event": "GSEPressureFeedSystemTankPressEvent", "value": 3050, "seconds_after_start": 2},
+    {"event": "GSERocketMassEvent", "value": 2500, "seconds_after_start": 3},
     {
-      "event": "newTempEvent_2",
-      "value": 72,
-      "seconds_after_start": 1
+      "event": "RadioStatusEvent",
+      "value": {"rxerrors": 1, "fixed": 2, "rssi": 180, "remrssi": 175, "txbuf": 90, "noise": 40, "remnoise": 42},
+      "seconds_after_start": 3
     },
-    {
-      "event": "newPressEvent",
-      "value": 15,
-      "seconds_after_start": 2
-    }
+    {"event": "GSEOxidizerTankPressEvent", "value": 1500, "seconds_after_start": 5},
+    {"event": "GSERocketMassEvent", "value": 2420, "seconds_after_start": 5}
+  ],
+  "EnvApp": [
+    {"event": "newTempEvent_1", "value": 21, "seconds_after_start": 2},
+    {"event": "newOxidizerPressEvent", "value": 1520, "seconds_after_start": 4}
   ],
   "EngineService": [
-    {
-      "event": "currentmode",
-      "value": 2,
-      "seconds_after_start": 2
-    }
+    {"event": "CurrentMode", "value": 2, "seconds_after_start": 4}
   ],
-
   "GPSService": [
     {
       "event": "GPSStatusEvent",
-      "value": {
-        "latitude": 52.2297,
-        "longitude": 21.0122,
-        "altitude": 100.5
-      },
-      "seconds_after_start": 7
+      "value": {"latitude": 52.2297, "longitude": 21.0122, "altitude": 100.5},
+      "seconds_after_start": 4
     }
   ]
 }
